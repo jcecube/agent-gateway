@@ -17,11 +17,11 @@ import threading
 import time
 import uuid
 from collections import OrderedDict
-from collections.abc import Awaitable, Callable, KeysView, Mapping
+from collections.abc import Awaitable, Callable, Iterable, KeysView, Mapping
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qs, urlparse
-from weakref import WeakKeyDictionary, WeakSet
+from weakref import WeakKeyDictionary, WeakSet, WeakValueDictionary
 
 import aiohttp
 from e2a.message import EventType, Message, Mode, ReqMethod
@@ -163,6 +163,8 @@ _LOCAL_ONLY_METHODS: frozenset[str] = frozenset()
 
 _STREAM_COALESCE_EVENT_TYPES = frozenset({"chat.delta", "chat.reasoning"})
 _STREAM_COALESCE_MAX_FRAMES = 32
+# Bound the pause in the shared dispatcher if a browser stops reading.
+_OUTBOUND_DRAIN_TIMEOUT = 0.25
 _TRAJECTORY_HINT_COALESCE_SECONDS = 0.016
 
 _WEB_FULL_PAYLOAD_EVENT_TYPES = frozenset(
@@ -350,6 +352,7 @@ class WebChannel(BaseWsChannel):
         # completion wait 表持有者注册。
         self._session_close_hook: Callable[[str], Any] | None = None
         self._queued_moa_notices: WeakKeyDictionary[asyncio.Queue, int] = WeakKeyDictionary()
+        self._drain_locks: WeakValueDictionary[asyncio.Queue, asyncio.Lock] = WeakValueDictionary()
         self._expert_processing_requests: dict[str, set[tuple[str, str]]] = {}
         # session_id -> 重新绑定的 ws_id: 刷新后经新连接完成 A4P 授权
         # (complete/reject) 时登记，把该恢复 turn 的迟到事件只投给这个 ws。
@@ -597,15 +600,88 @@ class WebChannel(BaseWsChannel):
         )
         return True
 
-    def _enqueue_send(self, ws: Any, data: Any) -> None:
+    def _project_outbound(self, ws: Any, data: Any) -> list[Any]:
         # All unary, streamed and pushed frames converge here, after internal
         # callbacks and busy-state tracking have consumed the canonical values.
         data = self._project_frame(data)
         # 内容脱敏只作用于网页展示副本；失败必须放行原帧，不能影响投递。
         tail_frames, data = self._apply_content_masking_frame(ws, data)
-        for tail in tail_frames:
-            self._enqueue_projected(ws, self._project_frame(tail))
-        self._enqueue_projected(ws, data)
+        frames = [self._project_frame(tail) for tail in tail_frames]
+        frames.append(data)
+        return frames
+
+    def _enqueue_send(self, ws: Any, data: Any) -> None:
+        for frame in self._project_outbound(ws, data):
+            self._enqueue_projected(ws, frame)
+
+    async def _deliver_web_frame(self, frame: dict[str, Any], clients: Iterable[Any]) -> None:
+        """Serve ready peers immediately and wait for congested writers in parallel."""
+        waiting = []
+        for ws in clients:
+            ws_id = getattr(ws, "_jiuwen_ws_id", "")
+            queue = self._send_queues.get(ws_id)
+            if queue is None or self._is_moa_status_frame(frame):
+                self._enqueue_send(ws, frame)
+                continue
+            writer = self._writers.get(ws_id)
+            if writer is None or self._is_writer_unavailable(ws, queue, writer):
+                self._enqueue_send(ws, frame)
+                continue
+            # Do not let a later producer jump ahead of a suspended put. Once
+            # the last waiter finishes, the weak value releases the fast path.
+            lock = self._drain_locks.get(queue)
+            if lock is None and not queue.full() and frame.get("event") != "chat.final":
+                self._enqueue_send(ws, frame)
+                continue
+            if lock is None:
+                lock = asyncio.Lock()
+                self._drain_locks[queue] = lock
+            waiting.append((ws, queue, writer, lock))
+        if len(waiting) == 1:
+            await self._deliver_in_order(frame, *waiting[0])
+        elif waiting:
+            await asyncio.gather(*(self._deliver_in_order(frame, *peer) for peer in waiting))
+
+    async def _deliver_in_order(
+        self, frame: dict[str, Any], ws: Any, queue: asyncio.Queue, writer: asyncio.Task, lock: asyncio.Lock,
+    ) -> None:
+        # A final may flush several masked tails. Keep them ahead of the final
+        # even when the writer must free a slot between two frames.
+        async with lock:
+            for item in self._project_outbound(ws, frame):
+                if writer.done() or getattr(ws, "closed", False):
+                    return
+                if not queue.full() or self._queued_moa_notices.get(queue, 0):
+                    self._enqueue_projected(ws, item)
+                    continue
+                data, op = self._trace_outbound_frame(ws, item)
+                try:
+                    async with asyncio.timeout(_OUTBOUND_DRAIN_TIMEOUT):
+                        await queue.put(data)
+                except TimeoutError:
+                    if op is not None:
+                        op.release_delivery(reason="queue_full")
+                    if not writer.done() and not getattr(ws, "closed", False):
+                        await self._close_stalled_peer(ws)
+                    return
+                except asyncio.CancelledError:
+                    if op is not None:
+                        op.release_delivery(reason="send_cancelled")
+                    raise
+
+    @staticmethod
+    async def _close_stalled_peer(ws: Any) -> None:
+        """Make a persistent overflow visible to the browser without blocking other peers."""
+        close = getattr(ws, "close", None)
+        if not callable(close):
+            logger.warning("[web] stalled outbound has no close handler ws_id=%s", ws._jiuwen_ws_id)
+            return
+        logger.warning("[web] outbound queue stalled, closing ws_id=%s", ws._jiuwen_ws_id)
+        try:
+            async with asyncio.timeout(_OUTBOUND_DRAIN_TIMEOUT):
+                await close(code=1013, reason="Outbound queue stalled")
+        except (TimeoutError, OSError, RuntimeError, WebSocketConnectionClosed):
+            logger.warning("[web] stalled socket close failed ws_id=%s", ws._jiuwen_ws_id)
 
     @staticmethod
     def _mask_scope(ws: Any) -> str:
@@ -728,7 +804,9 @@ class WebChannel(BaseWsChannel):
         if getattr(ws, _WEB_REGISTERED_AT_ATTR, None) is None:
             # 只记连接建立时刻：带显式 session_id 的每条请求都会重新 register_ws，
             # 若每次刷新，早已在的窗口会被误判成「后注册」的重连后继。
-            setattr(ws, _WEB_REGISTERED_AT_ATTR, time.monotonic())
+            # Consecutive connections may share one 15.6 ms monotonic tick on
+            # Windows. Use the high-resolution clock for registration order.
+            setattr(ws, _WEB_REGISTERED_AT_ATTR, time.perf_counter())
         await super().register_ws(ws, routing_key, evict_previous=evict_previous)
         if routing_key is not None and routing_key.session_id:
             self._claim_detached_origin(ws, routing_key.session_id)
@@ -983,7 +1061,7 @@ class WebChannel(BaseWsChannel):
         if frame is None:
             return
         try:
-            self._enqueue_send(ws, frame)
+            await self._deliver_web_frame(frame, (ws,))
         except Exception as e:
             if bool(getattr(ws, "closed", False)):
                 logger.debug(
@@ -1022,7 +1100,7 @@ class WebChannel(BaseWsChannel):
         if frame is None:
             return
         try:
-            self._enqueue_send(ws, frame)
+            await self._deliver_web_frame(frame, (ws,))
         except Exception as e:
             if bool(getattr(ws, "closed", False)):
                 logger.debug(
@@ -1972,8 +2050,7 @@ class WebChannel(BaseWsChannel):
             }
             if peers:
                 frame = self._serialize_frame(msg, None)
-                for peer in peers:
-                    self._enqueue_send(peer, frame)
+                await self._deliver_web_frame(frame, peers)
             else:
                 logger.debug(
                     "[WebChannel] session live has no subscriber session_id=%s id=%s",
@@ -2001,8 +2078,7 @@ class WebChannel(BaseWsChannel):
             )
             frame = self._serialize_frame(msg, None)  # 返回 dict，由 writer 统一序列化
             clients = self.clients
-            for w in clients:
-                self._enqueue_send(w, frame)
+            await self._deliver_web_frame(frame, clients)
             logger.debug(
                 "[WebChannel] health_check.relay broadcast to %d client(s) id=%s",
                 len(clients), getattr(msg, "id", ""),
@@ -2011,10 +2087,9 @@ class WebChannel(BaseWsChannel):
 
         if outbound_policy.is_cron_run_updated(msg):
             frame = self._serialize_frame(msg, None)
-            for client in self.clients:
-                if not self._matches_cron_recipient(client, msg):
-                    continue
-                self._enqueue_send(client, frame)
+            await self._deliver_web_frame(
+                frame, (client for client in self.clients if self._matches_cron_recipient(client, msg))
+            )
             return
 
         # ── 定时任务推 web：不绑定旧 session_id，以支持关闭 tab/换设备；但在
@@ -2034,8 +2109,7 @@ class WebChannel(BaseWsChannel):
                     ws for ws in self.clients
                     if self.connection_user_id(ws) == cron_user_id
                 ]
-            for w in clients:
-                self._enqueue_send(w, frame)
+            await self._deliver_web_frame(frame, clients)
             run_id = (msg.payload.get("cron") or {}).get("run_id", "")
             if not clients and self.clients:
                 logger.warning(
@@ -2057,8 +2131,7 @@ class WebChannel(BaseWsChannel):
         if outbound_policy.is_proactive_notification(msg):
             frame = self._serialize_frame(msg, None)  # 返回 dict，由 writer 统一序列化
             clients = self.clients
-            for w in clients:
-                self._enqueue_send(w, frame)
+            await self._deliver_web_frame(frame, clients)
             logger.debug(
                 "[WebChannel] proactive_notification broadcast to %d client(s) id=%s",
                 len(clients), getattr(msg, "id", ""),
@@ -2197,8 +2270,7 @@ class WebChannel(BaseWsChannel):
                 self._log_outbound_resolution(msg, OutboundResolution(
                     OutboundOutcome.DELIVERED, TargetLevel.CONNECTION, "web", "routing-target",
                 ))
-                for w in ws_set:
-                    self._enqueue_send(w, frame_data)
+                await self._deliver_web_frame(frame_data, ws_set)
                 return
             # V2 精确路由未命中 —— 回退到 session_id 路由
             logger.debug(
@@ -3515,7 +3587,7 @@ class WebChannel(BaseWsChannel):
             )
 
     async def _broadcast_to(self, frame: dict[str, Any], clients: set[Any]) -> None:
-        """向指定 clients 集合广播帧（走 per-ws writer，非阻塞入队）.
+        """向指定 clients 集合广播帧，优先向有空位的连接投递。
 
         入队 dict，由 writer 统一序列化一次，避免此处预 dumps。
         """
@@ -3526,8 +3598,7 @@ class WebChannel(BaseWsChannel):
         # context_window、parts 及兼容别名。
         if frame.get("event") == "context.usage":
             await self._persist_frontend_context_usage(frame)
-        for client in clients:
-            self._enqueue_send(client, frame)
+        await self._deliver_web_frame(frame, clients)
 
     # ── BaseWsChannel 抽象方法 ──
 

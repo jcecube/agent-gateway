@@ -26,8 +26,8 @@ logger = logging.getLogger(__name__)
 # 兼容标识：子类可覆写 defaults，或由 GatewayServer 注入
 _BROADCAST_FALLBACK_CHANNEL_IDS: frozenset[str] = frozenset()
 
-# per-ws 出站队列硬顶：writer 正常时队列几乎恒空；触顶说明对端已停止读取，
-# 继续排队只堆内存。丢弃并告警（停滞 transport 由写停滞看门狗回收，issue #4946）。
+# Per-connection memory bound. Web callers can wait briefly for writer capacity;
+# synchronous channels retain their non-blocking overflow policy.
 _SEND_QUEUE_MAX_FRAMES = 512
 _TRACE_LIMIT = 1024
 
@@ -526,12 +526,14 @@ class BaseWsChannel(BaseWebChannel):
         q = self._send_queues.get(ws_id)
         writer = self._writers.get(ws_id)
         if q is not None and writer is not None and not writer.done():
+            sentinel = None
             try:
-                q.put_nowait(None)  # 哨兵：发完残余帧后退出
+                q.put_nowait(None)
             except asyncio.QueueFull:
-                pass
+                # A blocked put cannot finish if the writer exits on a send error.
+                # Let writer completion bound the lifetime of this last put.
+                sentinel = asyncio.create_task(q.put(None))
             try:
-                # 给 writer 一个 flush 窗口；ws 已断时它会快速失败退出
                 await asyncio.wait_for(writer, timeout=5.0)
             except asyncio.TimeoutError:
                 logger.warning(
@@ -544,6 +546,10 @@ class BaseWsChannel(BaseWebChannel):
                 await asyncio.gather(writer, return_exceptions=True)
             except Exception:
                 pass  # writer 内部异常已记录，此处吞掉避免影响断连流程
+            finally:
+                if sentinel is not None:
+                    sentinel.cancel()
+                    await asyncio.gather(sentinel, return_exceptions=True)
         if writer is not None and not writer.done():
             writer.cancel()
         self._writers.pop(ws_id, None)

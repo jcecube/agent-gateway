@@ -96,6 +96,7 @@ generated: true
 | [B_20261207_1444_team-pause-stream-scope](bugfix/message_handler/B_20261207_1444_team-pause-stream-scope.md) | B | 团队暂停被拒或回包迟到时误撤接收流 | Yoggaboomin | 无独立 D：按任务中已确认的修复方案落实，沿用现有暂停事件与协议。 |
 | [B_20261208_0918_welink-bindings-edition-check-at-import](bugfix/channel_manager/web/B_20261208_0918_welink-bindings-edition-check-at-import.md) | B | WeLink 本地接口在并行单测中偶发被判为企业版而拒绝 | yechenzhen | 无独立 D：单模块的测试隔离缺陷修复，WeLink 本地接口的企业版判定规则没有变化，无独立设计。 |
 | [B_20261209_1436_enterprise_export_download](bugfix/channel_manager/B_20261209_1436_enterprise_export_download.md) | B | 企业版资产导出下载 400/502，且 HTTP 北向仅企业版挂载 | whds5279 | 无独立 D：企业平面 download 按 token/url 分流，缺路由三元组改为 400，资产 HTTP 北向只在企业版挂载。 |
+| [B_20261216_0909_web-socket-burst](bugfix/channel_manager/web/B_20261216_0909_web-socket-burst.md) | B | 并发流式输出挤满 WebSocket 出站队列时丢失正文与终态 | 羿寒 王 | 无独立 D：复用每连接有界队列和独立发送协程，沿用现有事件格式与会话重连机制。 |
 | [S_01_user_plane_auth](specs/enterprise/S_01_user_plane_auth.md) | S | 企业版用户面认证与准入规约 | yechenzhen | — |
 
 <a id="module-cron"></a>
@@ -185,6 +186,7 @@ generated: true
 | [D-20261210-0927-gateway-forwarding-perf](designs/active/D-20261210-0927-gateway-forwarding-perf/design.md) | D | Gateway 转发性能基线设计 | Yoggaboomin | — |
 | [D-20261210-1341-agentos-auth-revocation](designs/active/D-20261210-1341-agentos-auth-revocation/design.md) | D | AgentOS 账户吊销订阅设计方案 | yechenzhen | — |
 | [F_20261204_0931_agentos_workspace_affinity](features/F_20261204_0931_agentos_workspace_affinity.md) | F | 一体机 Gateway 按 workspace 接入和排程 | Yoggaboomin | 无独立 D：依据用户提供的一体机 VIP 引导方案和已确认的固定 workspace 归属约束，设计文件不在本仓。 |
+| [B_20261216_0909_web-socket-burst](bugfix/channel_manager/web/B_20261216_0909_web-socket-burst.md) | B | 并发流式输出挤满 WebSocket 出站队列时丢失正文与终态 | 羿寒 王 | 无独立 D：复用每连接有界队列和独立发送协程，沿用现有事件格式与会话重连机制。 |
 
 <a id="module-scripts-gateway_perf"></a>
 

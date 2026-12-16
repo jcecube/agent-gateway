@@ -22,6 +22,7 @@ generated: true
 | [enterprise/user_plane_auth](#module-enterprise-user_plane_auth) |
 | [extensions_v2](#module-extensions_v2) |
 | [message_handler](#module-message_handler) |
+| [routing](#module-routing) |
 | [southbound/data](#module-southbound-data) |
 
 <a id="module-channel_manager"></a>
@@ -59,6 +60,7 @@ generated: true
 | [B_20261207_1444_team-pause-stream-scope](message_handler/B_20261207_1444_team-pause-stream-scope.md) | B | 团队暂停被拒或回包迟到时误撤接收流 | Yoggaboomin | 无独立 D：按任务中已确认的修复方案落实，沿用现有暂停事件与协议。 |
 | [B_20261208_0918_welink-bindings-edition-check-at-import](channel_manager/web/B_20261208_0918_welink-bindings-edition-check-at-import.md) | B | WeLink 本地接口在并行单测中偶发被判为企业版而拒绝 | yechenzhen | 无独立 D：单模块的测试隔离缺陷修复，WeLink 本地接口的企业版判定规则没有变化，无独立设计。 |
 | [B_20261209_1436_enterprise_export_download](channel_manager/B_20261209_1436_enterprise_export_download.md) | B | 企业版资产导出下载 400/502，且 HTTP 北向仅企业版挂载 | whds5279 | 无独立 D：企业平面 download 按 token/url 分流，缺路由三元组改为 400，资产 HTTP 北向只在企业版挂载。 |
+| [B_20261216_0909_web-socket-burst](channel_manager/web/B_20261216_0909_web-socket-burst.md) | B | 并发流式输出挤满 WebSocket 出站队列时丢失正文与终态 | 羿寒 王 | 无独立 D：复用每连接有界队列和独立发送协程，沿用现有事件格式与会话重连机制。 |
 
 <a id="module-cron"></a>
 
@@ -93,6 +95,14 @@ generated: true
 |---|---|---|---|---|
 | [B_20261203_0953_execution-completion-marker](message_handler/B_20261203_0953_execution-completion-marker.md) | B | 携带执行标识的结束标记被发布为空 chat.final | 刘瑜 | 无独立 D：补齐既有内部结束标记的执行标识兼容，不新增事件或改变业务事件语义。 |
 | [B_20261207_1444_team-pause-stream-scope](message_handler/B_20261207_1444_team-pause-stream-scope.md) | B | 团队暂停被拒或回包迟到时误撤接收流 | Yoggaboomin | 无独立 D：按任务中已确认的修复方案落实，沿用现有暂停事件与协议。 |
+
+<a id="module-routing"></a>
+
+## routing
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [B_20261216_0909_web-socket-burst](channel_manager/web/B_20261216_0909_web-socket-burst.md) | B | 并发流式输出挤满 WebSocket 出站队列时丢失正文与终态 | 羿寒 王 | 无独立 D：复用每连接有界队列和独立发送协程，沿用现有事件格式与会话重连机制。 |
 
 <a id="module-southbound-data"></a>
 
